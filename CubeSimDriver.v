@@ -1,0 +1,316 @@
+module CubeSimDriver (
+    // CLOCK
+    input               CLOCK_50,
+
+    // 7-SEG
+    output      [6:0]   HEX0,
+    output      [6:0]   HEX1,
+    output      [6:0]   HEX2,
+    output      [6:0]   HEX4,
+    output      [6:0]   HEX5,
+
+    // BUTTONS
+    input       [3:0]   KEY,
+
+    // LEDS
+    output      [9:0]   LEDR,
+
+    // SWITCHES
+    input       [9:0]   SW,
+	 
+    // VGA
+    output              VGA_BLANK_N,
+    output      [7:0]   VGA_B,
+    output              VGA_CLK,
+    output      [7:0]   VGA_G,
+    output              VGA_HS,
+    output      [7:0]   VGA_R,
+    output              VGA_SYNC_N,
+    output              VGA_VS
+);
+
+    //================================================================
+    // BASIC SIGNALS
+    //================================================================
+    wire clk = CLOCK_50;
+    wire rst = KEY[3];  // active-low
+
+    wire [2:0] faceSelect      = SW[9:7];
+    wire [1:0] rotationControl = SW[1:0];
+    wire [5:0] faceInput       = {3'b000, faceSelect};
+
+    //================================================================
+    // ONE-SHOT BUTTON INPUTS
+    //================================================================
+    wire scramble_raw = ~KEY[2];
+    wire move_raw     = ~KEY[1];
+    wire undo_raw     = ~KEY[0];
+
+    reg scramble_ff0, scramble_ff1;
+    reg move_ff0,     move_ff1;
+    reg undo_ff0,     undo_ff1;
+
+    always @(posedge clk or negedge rst) begin
+        if (!rst) begin
+            scramble_ff0 <= 0; scramble_ff1 <= 0;
+            move_ff0     <= 0; move_ff1     <= 0;
+            undo_ff0     <= 0; undo_ff1     <= 0;
+        end else begin
+            scramble_ff0 <= scramble_raw;
+            scramble_ff1 <= scramble_ff0;
+            move_ff0     <= move_raw;
+            move_ff1     <= move_ff0;
+            undo_ff0     <= undo_raw;
+            undo_ff1     <= undo_ff0;
+        end
+    end
+
+    wire scramble_pulse = scramble_ff0 & ~scramble_ff1;
+    wire move_pulse     = move_ff0     & ~move_ff1;
+    wire undo_pulse     = undo_ff0     & ~undo_ff1;
+
+    //================================================================
+    // FSM
+    //================================================================
+    reg [6:0] S, NS;
+
+    localparam START    = 7'd0,
+               DISPLAY  = 7'd1,
+               SCRAMBLE = 7'd2,
+               MOVE     = 7'd3,
+               DONE     = 7'd6;
+
+    //================================================================
+    // CUBE STATE + STACK
+    //================================================================
+    reg  [161:0] cubeFlat;
+    wire [161:0] cubeFlatNext;
+
+    reg  [161:0] history [0:63];
+    reg  [5:0]   histPtr;
+
+    reg isSolved;
+
+    // NEW: track if user has actually scrambled / moved
+    reg gameStarted;
+
+    // solved pattern (matches START initialization)
+    localparam [161:0] SOLVED_CUBE = {
+        {9{3'b101}},
+        {9{3'b100}},
+        {9{3'b011}},
+        {9{3'b010}},
+        {9{3'b001}},
+        {9{3'b000}}
+    };
+
+    wire solvedNow = (cubeFlat == SOLVED_CUBE);
+
+    //================================================================
+    // ROTATION SELECTION
+    //================================================================
+    reg [2:0] rotCount;
+
+    always @(*) begin
+        case (rotationControl)
+            2'b01: rotCount = 3'd1; // CW
+            2'b10: rotCount = 3'd3; // CCW
+            2'b11: rotCount = 3'd2; // double
+            default: rotCount = 3'd0;
+        endcase
+    end
+
+    //================================================================
+    // RANDOM MOVE GENERATOR
+    //================================================================
+    wire [2:0] randFace;
+    wire [1:0] randRot;
+
+    moveGenerator rng (
+        .clk(clk),
+        .rst(rst),
+        .nextFace(randFace),
+        .nextRotation(randRot)
+    );
+
+    //================================================================
+    // SELECT MOVE SOURCE
+    //================================================================
+    reg [5:0] curFace;
+    reg [2:0] curRotCount;
+
+    always @(*) begin
+        curFace     = faceInput;
+        curRotCount = rotCount;
+
+        if (S == SCRAMBLE) begin
+            curFace = {3'b000, randFace};
+            case (randRot)
+                2'd0: curRotCount = 3'd1;
+                2'd1: curRotCount = 3'd3;
+                2'd2: curRotCount = 3'd2;
+                default: curRotCount = 3'd0;
+            endcase
+        end
+    end
+
+    //================================================================
+    // MOVE ENGINE
+    //================================================================
+    cubeState turnCube (
+        .nextFaceMove(curFace),
+        .nextRotation(curRotCount),
+        .cubeState(cubeFlat),
+        .cubeStateNew(cubeFlatNext)
+    );
+
+    //================================================================
+    // COUNTERS
+    //================================================================
+    reg [5:0] scrambleCount;
+    reg [9:0] moveCount;
+
+    //================================================================
+    // 7-SEGMENT DISPLAY
+    //================================================================
+    wire [3:0] onesDigit     =  moveCount        % 10;
+    wire [3:0] tensDigit     = (moveCount / 10)  % 10;
+    wire [3:0] hundredsDigit =  moveCount        / 100;
+
+    wire [3:0] faceDigit = {1'b0, faceSelect};
+    wire [3:0] rotDigit  = {1'b0, rotCount};
+
+    seven_segment      d0 (.SW(onesDigit),     .HEX0(HEX0));
+    seven_segment      d1 (.SW(tensDigit),     .HEX0(HEX1));
+    seven_segment      d2 (.SW(hundredsDigit), .HEX0(HEX2));
+
+    seven_segment_move rotDisp  (.SW(rotDigit + 10), .HEX0(HEX4));
+    seven_segment_move faceDisp (.SW(faceDigit),     .HEX0(HEX5));
+	 
+    //================================================================
+    // VGA
+    //================================================================
+    vga_Top printCube (
+        .clk(clk),
+        .color(cubeFlat),
+        .rst(rst),
+        .solved(isSolved),
+        .VGA_BLANK_N(VGA_BLANK_N),
+        .VGA_B(VGA_B),
+        .VGA_CLK(VGA_CLK),
+        .VGA_G(VGA_G),
+        .VGA_HS(VGA_HS),
+        .VGA_R(VGA_R),
+        .VGA_SYNC_N(VGA_SYNC_N),
+        .VGA_VS(VGA_VS)
+    );
+
+    //================================================================
+    // SEQUENTIAL LOGIC
+    //================================================================
+    integer i;
+
+    always @(posedge clk or negedge rst) begin
+        if (!rst) begin
+            S             <= START;
+            cubeFlat      <= 162'd0;
+            scrambleCount <= 0;
+            moveCount     <= 0;
+            histPtr       <= 0;
+            isSolved      <= 1'b0;
+            gameStarted   <= 1'b0;
+        end else begin
+            S <= NS;
+
+            case (S)
+
+                START: begin
+                    for (i=0; i<54; i=i+1) begin
+                        if      (i < 9)   cubeFlat[3*i +: 3] <= 3'b000;
+                        else if (i < 18)  cubeFlat[3*i +: 3] <= 3'b001;
+                        else if (i < 27)  cubeFlat[3*i +: 3] <= 3'b010;
+                        else if (i < 36)  cubeFlat[3*i +: 3] <= 3'b011;
+                        else if (i < 45)  cubeFlat[3*i +: 3] <= 3'b100;
+                        else              cubeFlat[3*i +: 3] <= 3'b101;
+                    end
+                    histPtr       <= 0;
+                    scrambleCount <= 0;
+                    moveCount     <= 0;
+                    isSolved      <= 1'b0;
+                    gameStarted   <= 1'b0;   // still not started
+                end
+
+                SCRAMBLE: begin
+                    cubeFlat      <= cubeFlatNext;
+                    scrambleCount <= scrambleCount + 1;
+                    moveCount     <= 0;
+                    isSolved      <= 1'b0;
+                    gameStarted   <= 1'b1;   // user has interacted
+                end
+
+                MOVE: begin
+                    if (histPtr < 63) begin
+                        history[histPtr] <= cubeFlat;
+                        histPtr          <= histPtr + 1;
+                    end
+                    cubeFlat <= cubeFlatNext;
+                    if (moveCount != 999 && curRotCount > 0)
+                        moveCount <= moveCount + 1;
+
+                    gameStarted <= 1'b1;     // user has interacted
+                end
+
+                DISPLAY: begin
+                    if (undo_pulse && histPtr > 0) begin
+                        histPtr   <= histPtr - 1;
+                        cubeFlat  <= history[histPtr - 1];
+                        if (moveCount > 0)
+                            moveCount <= moveCount - 1;
+                    end
+                    // isSolved only asserted in DONE
+                end
+
+                DONE: begin
+                    isSolved <= 1'b1;
+                end
+            endcase
+        end
+    end
+
+    //================================================================
+    // NEXT STATE LOGIC
+    //================================================================
+    always @(*) begin
+        case (S)
+            START:
+                NS = DISPLAY;
+
+            DISPLAY: begin
+                if (scramble_pulse)
+                    NS = SCRAMBLE;
+                else if (move_pulse)
+                    NS = MOVE;
+                else if (gameStarted && solvedNow)  // <--- only after scramble/move
+                    NS = DONE;
+                else
+                    NS = DISPLAY;
+            end
+
+            SCRAMBLE:
+                NS = (scrambleCount == 6'd3) ? DISPLAY : SCRAMBLE;
+
+            MOVE:
+                NS = DISPLAY;
+
+            DONE:
+                NS = DONE;
+
+            default:
+                NS = START;
+        endcase
+    end
+
+    assign LEDR[6:0] = S;
+    assign LEDR[9:7] = 3'b000;
+
+endmodule
